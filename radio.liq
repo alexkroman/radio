@@ -917,20 +917,23 @@ list.iter(recorder, shows)
 # No autocue: a block plays as recorded, with the broadcast's levels and
 # crossfades.
 #
-# The stream picks the next block as one starts (request.dynamic queues it,
-# hours ahead), so it doesn't pick one scripts/prune-archive.sh will delete
-# before it plays (it would fail to open, "No such file or directory"), if
-# it has another: prune_soon.
+# The stream queues its next block hours ahead (request.dynamic), so it
+# doesn't pick one scripts/prune-archive.sh will delete before it plays (it
+# would fail to open, "No such file or directory"), if it has another:
+# prune_soon. And a block already queued that prune_soon comes to say will
+# go is swapped for another (stale_queue): with only the pick checked, a
+# queued block was still pruned before it played seven times in five days.
 archive_keep = max(1, int_of_string(default=1, environment.get("ARCHIVE_KEEP")))
 
 # Which of a show's `blocks` (sorted by name: oldest first) prune-archive.sh
-# may delete within the next 8 h (a block plays about six): while the show
-# is on air or starts within the hour, its block will be done within that,
-# and then all but the newest ARCHIVE_KEEP go, so all but the newest
-# ARCHIVE_KEEP - 1 now; and any that'll be up 14 days less an hour by then.
+# may delete within the next 8 h (a block plays about six): from the hour
+# before the show until the prune after its block is done (the first hourly
+# run after the show ends and its block closes, up to two hours on), all but
+# the newest ARCHIVE_KEEP go, so all but the newest ARCHIVE_KEEP - 1 now; and
+# any that'll be up 14 days less an hour by then.
 def prune_soon(slug, blocks) =
   hour = time.local().hour
-  on = within(hour, hours_of(slug)) or within((hour + 1) mod 24, hours_of(slug))
+  on = list.exists(fun (d) -> within((hour + d) mod 24, hours_of(slug)), [22, 23, 0, 1])
   oldest = list.prefix(on ? max(0, list.length(blocks) - archive_keep + 1) : 0, blocks)
   list.filter(fun (b) -> list.mem(b, oldest) or file.mtime(b) < time() - (20100. * 60. - 8. * 3600.), blocks)
 end
@@ -976,12 +979,16 @@ def block_stream(f) =
     ]
   end
 
+  # The show's blocks, oldest first.
+  def show_blocks() =
+    list.filter(
+      fun (b) -> slug_of_block(b) == slug,
+      file.ls(absolute=true, sorted=true, pattern="*.mp3", archive_blocks)
+    )
+  end
+
   def next() =
-    blocks =
-      list.filter(
-        fun (b) -> slug_of_block(b) == slug,
-        file.ls(absolute=true, sorted=true, pattern="*.mp3", archive_blocks)
-      )
+    blocks = show_blocks()
     soon = prune_soon(slug, blocks)
     lasting = list.filter(fun (b) -> not list.mem(b, soon), blocks)
     blocks = lasting == [] ? blocks : lasting
@@ -1011,6 +1018,34 @@ def block_stream(f) =
     end
   end
   blocks = request.dynamic(id="blocks-#{slug}", retry_delay=60., next)
+
+  # Every minute: a queued block that's gone, or that prune_soon says will
+  # go while there's one it doesn't, is dropped for a new pick (next only
+  # picks those).
+  def stale_queue() =
+    all = show_blocks()
+    soon = prune_soon(slug, all)
+    stale =
+      list.filter(
+        fun (f) -> not file.exists(f) or (list.mem(f, soon) and list.length(soon) < list.length(all)),
+        list.filter(fun (f) -> f != "", list.map(request.filename, blocks.queue()))
+      )
+    if
+      stale != []
+    then
+      names =
+        string.concat(
+          separator=", ",
+          list.map(path.basename, stale)
+        )
+      log.important(
+        "Show stream #{slug}: #{names} queued but about to be pruned; picking another"
+      )
+      blocks.set_queue([])
+      blocks.fetch()
+    end
+  end
+  thread.run(every=60., stale_queue)
 
   # The block playing: its tracks still to come, and when it started, by
   # the source's clock (time(): elapsed() and on_position count from the

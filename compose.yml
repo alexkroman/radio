@@ -103,7 +103,7 @@ services:
     <<: [*hardening, *logging]
     group_add: ["10001"]
     restart: unless-stopped
-    image: savonet/liquidsoap:v2.4.6
+    image: savonet/liquidsoap:v2.4.7
     command: ["/radio.liq"]
     environment:
       TZ: ${TZ:-America/Los_Angeles}
